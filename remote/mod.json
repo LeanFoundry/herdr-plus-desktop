@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Remote",
+  "palette": [
+    { "title": "SFTP: browse and copy files between machines", "command": "tab.new", "args": { "mod": "remote", "name": "SFTP", "props": { "view": "files" } }, "group": "Remote", "words": "sftp files upload download transfer scp ssh termius" },
+    { "title": "Port forwarding: tunnels to your servers", "command": "tab.new", "args": { "mod": "remote", "name": "Tunnels", "props": { "view": "tunnels" } }, "group": "Remote", "words": "port forward tunnel ssh localhost socks termius" }
+  ]
+}
