@@ -55,6 +55,7 @@ export class EditorPage {
         this.status = "Opened";
       } catch (e) {
         this.error = String(e?.message ?? e).replace(/^Error:\s*/, "");
+        this.status = "Not opened";
       } finally {
         cx.notify();
       }

@@ -4,7 +4,7 @@
 // it. Right-click for everything else.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
 import { theme, run, settings, pickFiles, home, spaces, openOverlay } from "herdr";
 import { LOCAL, loadHosts, hostKey, sshOptions } from "./hosts.js";
 import * as ops from "./ops.js";
@@ -21,25 +21,45 @@ function shortCrumbs(all) {
   return all.length <= 5 ? all : [all[0], { gap: true }, ...all.slice(-3)];
 }
 
-/** Case-insensitive, with numbers in order (file2 before file10). */
-function byName(a, b) {
-  const x = a.toLowerCase();
-  const y = b.toLowerCase();
-  const re = /(\d+)|(\D+)/g;
-  const xs = x.match(re) ?? [];
-  const ys = y.match(re) ?? [];
-  for (let i = 0; i < Math.min(xs.length, ys.length); i++) {
-    const [p, q] = [xs[i], ys[i]];
-    if (p === q) continue;
-    const [m, n] = [Number(p), Number(q)];
-    if (!Number.isNaN(m) && !Number.isNaN(n) && m !== n) return m - n;
-    return p < q ? -1 : 1;
+/**
+ * Sort key: lower case, with every run of digits padded so plain string
+ * order puts file2 before file10. Made once per entry, not per comparison:
+ * big folders sort thousands of times per listing.
+ */
+function sortKey(entry) {
+  if (entry.k === undefined) entry.k = entry.name.toLowerCase().replace(/\d+/g, (d) => d.replace(/^0+(?=\d)/, "").padStart(20, "0"));
+  return entry.k;
+}
+
+/**
+ * Folders first, then by name, size or date. Each entry gets one key string
+ * and the engine's own string sort orders them: no script runs per
+ * comparison, which keeps folders of thousands of files fast.
+ */
+function sortEntries(list, key, asc) {
+  const pad = (n) => String(Math.max(0, Math.floor(Number(n) || 0))).padStart(16, "0");
+  const dirs = [];
+  const files = [];
+  list.forEach((e, i) => {
+    const k = key === "size" ? `${pad(e.size)}\u0001${sortKey(e)}` : key === "mtime" ? `${pad(e.mtime)}\u0001${sortKey(e)}` : sortKey(e);
+    (e.dir ? dirs : files).push(`${k}\u0000${i}`);
+  });
+  dirs.sort();
+  files.sort();
+  if (!asc) {
+    dirs.reverse();
+    files.reverse();
   }
-  return xs.length - ys.length || (a < b ? -1 : a > b ? 1 : 0);
+  const back = (s) => list[Number(s.slice(s.lastIndexOf("\u0000") + 1))];
+  return dirs.map(back).concat(files.map(back));
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const MAX_ROWS = 3000;
+const ROW_HEIGHT = 30;
+// Rows built beyond the visible ones on each side. Only these are real
+// elements; the rest of a long folder is two spacers, so a folder of
+// thousands of files costs about the same per frame as a small one.
+const ROW_BUFFER = 40;
 
 function newPanel(idx) {
   return {
@@ -59,6 +79,10 @@ function newPanel(idx) {
     picking: idx === 1,
     editingPath: false,
     gen: 0,
+    scroll: ScrollHandle.new(),
+    win: { start: 0, end: 0 },
+    toTop: false,
+    visibleMemo: null,
   };
 }
 
@@ -169,9 +193,12 @@ export class FilesPage {
       try {
         const r = await ops.list(host, path);
         if (panel.gen !== gen) return;
+        const moved = panel.path !== r.path;
         panel.path = r.path;
         panel.entries = r.entries;
         panel.limited = r.limited;
+        if (moved) panel.toTop = true;
+        this.visible(panel); // sort now, not while drawing
         if (!keepSelection) {
           panel.sel = new Set();
           panel.anchor = null;
@@ -211,17 +238,54 @@ export class FilesPage {
     if (panel.host && parent(panel.path) !== panel.path) this.open(panel, panel.host, parent(panel.path), cx);
   }
 
+  /** First and last row on screen, from the scroll area's position. */
+  shownRows(panel) {
+    let top = 0;
+    let height = 800;
+    try {
+      top = panel.scroll.offset().y;
+      height = panel.scroll.viewport_size().height || height;
+    } catch {
+      // Not laid out yet: treat it as at the top.
+    }
+    const first = Math.floor(Math.max(0, top - 4) / ROW_HEIGHT);
+    return { first, last: first + Math.ceil(height / ROW_HEIGHT) };
+  }
+
+  /** Which rows to build: the ones on screen and ROW_BUFFER more each side. */
+  rowWindow(panel, count) {
+    if (panel.toTop) return { start: 0, end: Math.min(count, ROW_BUFFER * 3) };
+    const { first, last } = this.shownRows(panel);
+    const start = Math.max(0, Math.min(first, count) - ROW_BUFFER);
+    return { start, end: Math.min(count, last + ROW_BUFFER) };
+  }
+
+  /** Re-render once scrolling gets near the edge of the rows built. */
+  followScroll(cx) {
+    const margin = ROW_BUFFER / 2;
+    for (const panel of this.panels) {
+      if (!panel.host || panel.picking) continue;
+      const count = this.visible(panel).length;
+      const { first, last } = this.shownRows(panel);
+      if ((panel.win.start > 0 && first < panel.win.start + margin) || (panel.win.end < count && last > panel.win.end - margin)) {
+        cx.notify();
+        return;
+      }
+    }
+  }
+
+  /** The rows to show, filtered and sorted; cached until any input changes. */
   visible(panel) {
     const f = panel.filter.trim().toLowerCase();
     const { key, asc } = panel.sort;
-    const list = panel.entries.filter((e) => (panel.hidden || !e.name.startsWith(".")) && (!f || e.name.toLowerCase().includes(f)));
-    const dir = asc ? 1 : -1;
-    list.sort((a, b) => {
-      if (a.dir !== b.dir) return a.dir ? -1 : 1;
-      if (key === "size") return dir * ((a.size ?? 0) - (b.size ?? 0)) || byName(a.name, b.name);
-      if (key === "mtime") return dir * ((a.mtime ?? 0) - (b.mtime ?? 0)) || byName(a.name, b.name);
-      return dir * byName(a.name, b.name);
-    });
+    const memo = panel.visibleMemo;
+    if (memo && memo.entries === panel.entries && memo.f === f && memo.key === key && memo.asc === asc && memo.hidden === panel.hidden) return memo.list;
+    const list = sortEntries(
+      panel.entries.filter((e) => (panel.hidden || !e.name.startsWith(".")) && (!f || e.name.toLowerCase().includes(f))),
+      key,
+      asc,
+    );
+    panel.visibleMemo = { entries: panel.entries, f, key, asc, hidden: panel.hidden, list };
     return list;
   }
 
@@ -484,6 +548,8 @@ export class FilesPage {
   }
 
   windowMove(e, cx) {
+    // Dragging a scrollbar sends no wheel events; catch up on mouse moves.
+    if (e.pressed_button === "left" && !this.drag) this.followScroll(cx);
     if (!this.press && !this.drag) return;
     if (e.pressed_button !== "left") {
       this.press = null;
@@ -606,6 +672,9 @@ export class FilesPage {
       if (!entry) return;
       panel.sel = new Set([entry.name]);
       panel.anchor = entry.name;
+      const index = list.indexOf(entry);
+      // Children of the list are: top spacer, the built rows, bottom spacer.
+      if (index >= panel.win.start && index < panel.win.end) panel.scroll.scroll_to_item(index - panel.win.start + 1);
       cx.notify();
     };
     if (k === "down") pick(current + 1);
@@ -828,7 +897,12 @@ export class FilesPage {
 
   listing(t, panel, cx) {
     const list = this.visible(panel);
-    const shown = list.slice(0, MAX_ROWS);
+    const win = this.rowWindow(panel, list.length);
+    panel.win = win;
+    if (panel.toTop) {
+      panel.toTop = false;
+      panel.scroll.scroll_to_item(0);
+    }
     const head = (label, key, width) => {
       const on = panel.sort.key === key;
       return h_flex()
@@ -849,7 +923,6 @@ export class FilesPage {
     };
     const selCount = panel.sel.size;
     const other = this.other(panel);
-    const rows = shown.map((entry, i) => this.row(t, panel, entry, i, list));
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -875,6 +948,8 @@ export class FilesPage {
           .min_h(0)
           .p(4)
           .overflow_y_scrollbar()
+          .track_scroll(panel.scroll)
+          .on_scroll_wheel((_e, cx) => this.followScroll(cx))
           .on_mouse_down("right", (e, cx) => this.rowMenu(panel, null, e, cx))
           .on_mouse_down("left", (_e, cx) => {
             if (!this.press) {
@@ -882,11 +957,13 @@ export class FilesPage {
               cx.notify();
             }
           })
-          .children(rows)
+          .child(div().flex_none().h(win.start * ROW_HEIGHT))
+          .children(list.slice(win.start, win.end).map((entry, j) => this.row(t, panel, entry, win.start + j, list)))
+          .child(div().flex_none().h((list.length - win.end) * ROW_HEIGHT))
           .when(panel.loading && !panel.entries.length, (el) => el.child(this.emptyText(t, "Loading…")))
           .when(!!panel.error, (el) => el.child(this.errorCard(t, panel)))
           .when(!panel.loading && !panel.error && !list.length, (el) => el.child(this.emptyText(t, panel.filter ? "Nothing matches the filter" : "This folder is empty. Drop files here to upload them.")))
-          .when(list.length > MAX_ROWS || panel.limited, (el) => el.child(this.emptyText(t, `Showing the first ${Math.min(list.length, MAX_ROWS)} entries. Use the filter to find others.`))),
+          .when(panel.limited, (el) => el.child(this.emptyText(t, `Showing the first ${panel.entries.length} entries. Use the filter or open a subfolder.`))),
       )
       .child(
         h_flex()
@@ -919,7 +996,7 @@ export class FilesPage {
     const hoverValue = { panel: panel.idx, name: entry.name, dir: entry.dir };
     return h_flex()
       .id(`row-${panel.idx}-${i}`)
-      .h(30)
+      .h(ROW_HEIGHT)
       .flex_none()
       .px(10)
       .gap(10)
