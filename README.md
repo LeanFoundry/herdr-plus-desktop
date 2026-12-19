@@ -27,7 +27,7 @@ Nothing is installed on the servers. It uses your own OpenSSH: keys,
 2. Clone this repository and install the mod:
 
    ```bash
-   git clone ssh://git@gitlab.playcourt.id:31022/ai-platform/dev-tools/herdr-plus-desktop.git
+   git clone https://github.com/LeanFoundry/herdr-plus-desktop.git
    cd herdr-plus-desktop
    sh install.sh                                         # Linux and macOS
    ```
@@ -86,6 +86,4 @@ background through `hc`; `ops.js` runs file commands on each kind of host;
 
 ## License
 
-Apache-2.0, see `LICENSE`. Not made or supported by the Herdr team. The
-terminal version of these features is
-[herdr-plus](https://gitlab.playcourt.id/ai-platform/dev-tools/herdr-plus).
+Apache-2.0, see `LICENSE`. Not made or supported by the Herdr team.
